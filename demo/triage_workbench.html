@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Protected Preview — Triage Workbench</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #101D2E;
+    font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+    color: #E2E8F0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .gate {
+    width: 460px; max-width: 92vw;
+    background: #1B2D44; border: 1px solid #2A4258; border-radius: 14px;
+    padding: 40px 38px; text-align: center;
+    box-shadow: 0 18px 60px rgba(0,0,0,0.5);
+  }
+  .lock { font-size: 40px; margin-bottom: 14px; }
+  h1 { font-size: 24px; margin-bottom: 10px; color: #F8FAFC; }
+  h1 .accent { color: #0EA5C4; }
+  p { font-size: 13.5px; line-height: 1.55; color: #94A3B8; margin-bottom: 22px; }
+  input {
+    width: 100%; padding: 12px 14px; font-size: 16px;
+    background: #101D2E; color: #F8FAFC;
+    border: 1px solid #2A4258; border-radius: 8px; outline: none;
+    text-align: center; letter-spacing: 2px;
+  }
+  input:focus { border-color: #0EA5C4; }
+  button {
+    width: 100%; margin-top: 14px; padding: 12px;
+    background: linear-gradient(135deg, #F5B731, #E08828);
+    color: #101D2E; font-weight: 800; font-size: 15px;
+    border: none; border-radius: 8px; cursor: pointer; letter-spacing: 0.4px;
+  }
+  button:hover { filter: brightness(1.08); }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  #err { margin-top: 14px; font-size: 13px; color: #DC2A45; font-weight: 600; min-height: 18px; }
+  .note { margin-top: 18px; font-size: 11px; color: #64748B; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="gate">
+  <div class="lock">&#128274;</div>
+  <h1>Protected <span class="accent">preview</span></h1>
+  <p>This material is confidential and shared with a selected audience.
+  Enter the access password you received to continue.</p>
+  <input id="pw" type="password" placeholder="Access password" autocomplete="off" autofocus>
+  <button id="go">Unlock</button>
+  <div id="err"></div>
+  <div class="note">The content is stored encrypted. Nothing readable is
+  downloaded or rendered until the correct password unlocks it, and the
+  password itself never appears on this page or in its source.</div>
+</div>
+<script src="workbench.enc.js"></script>
+<script>
+(function () {
+  var els = 310000;
+
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function keyFromPassword(pw, salt, iters) {
+    var pwBytes = new TextEncoder().encode(pw);
+    return crypto.subtle.importKey("raw", pwBytes, "PBKDF2", false, ["deriveKey"])
+      .then(function (base) {
+        return crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt: salt, iterations: iters, hash: "SHA-256" },
+          base,
+          { name: "AES-GCM", length: 256 },
+          true,
+          ["decrypt"]
+        );
+      });
+  }
+
+  function decryptWithKey(aesKey, iv, ct) {
+    return crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, aesKey, ct)
+      .then(function (plain) { return new TextDecoder().decode(plain); });
+  }
+
+  function rememberKey(aesKey) {
+    return crypto.subtle.exportKey("raw", aesKey).then(function (raw) {
+      try { localStorage.setItem("esl-pov-key", bytesToB64(new Uint8Array(raw))); } catch (e) {}
+    });
+  }
+
+  function storedKey() {
+    var saved = null;
+    try { saved = localStorage.getItem("esl-pov-key"); } catch (e) {}
+    if (!saved) return Promise.reject(new Error("none"));
+    return crypto.subtle.importKey("raw", b64ToBytes(saved), "AES-GCM", true, ["decrypt"]);
+  }
+
+  function render(html) {
+    try { document.querySelector(".gate").style.display = "none"; } catch (e) {}
+    var f = document.createElement("iframe");
+    f.style.cssText = "position:fixed;top:0;left:0;width:100%;height:100%;border:0;z-index:100";
+    f.src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    document.body.appendChild(f);
+  }
+
+  function fail(msg) {
+    document.getElementById("err").textContent = msg;
+    var b = document.getElementById("go");
+    b.disabled = false; b.textContent = "Unlock";
+  }
+
+  function unlock(pw) {
+    var blob = window.__ENC__;
+    var salt = b64ToBytes(blob.salt), iv = b64ToBytes(blob.iv), ct = b64ToBytes(blob.ct);
+    return keyFromPassword(pw, salt, blob.iters || els)
+      .then(function (aesKey) {
+        return decryptWithKey(aesKey, iv, ct).then(function (html) {
+          return rememberKey(aesKey).then(function () { return html; });
+        });
+      });
+  }
+
+  function tryStored() {
+    var blob = window.__ENC__;
+    var iv = b64ToBytes(blob.iv), ct = b64ToBytes(blob.ct);
+    return storedKey()
+      .then(function (aesKey) { return decryptWithKey(aesKey, iv, ct); })
+      .then(render)
+      .catch(function () {
+        try { localStorage.removeItem("esl-pov-key"); } catch (e) {}
+      });
+  }
+
+  document.getElementById("go").addEventListener("click", function () {
+    var pw = document.getElementById("pw").value;
+    if (!pw) { fail("Enter the password."); return; }
+    var b = this;
+    b.disabled = true; b.textContent = "Decrypting…";
+    document.getElementById("err").textContent = "";
+    unlock(pw).then(render).catch(function () { fail("Wrong password — try again."); });
+  });
+
+  document.getElementById("pw").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") document.getElementById("go").click();
+  });
+
+  tryStored();
+})();
+</script>
+</body>
+</html>
